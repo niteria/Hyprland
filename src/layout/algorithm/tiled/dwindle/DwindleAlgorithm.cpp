@@ -62,8 +62,8 @@ struct Layout::Tiled::SDwindleNodeData {
 
             children[0]->recalcSizePosRecursive(force);
             children[1]->recalcSizePosRecursive(force);
-        } else
-            pTarget->setPositionGlobal(box);
+        } else if (auto t = pTarget.lock())
+            t->setPositionGlobal(box);
     }
 };
 
@@ -306,7 +306,8 @@ void CDwindleAlgorithm::removeTarget(SP<ITarget> target) {
     std::erase(m_dwindleNodesData, PPARENT);
     std::erase(m_dwindleNodesData, PNODE);
 
-    recalculate();
+    if (!g_pCompositor->m_isShuttingDown)
+        recalculate();
 }
 
 void CDwindleAlgorithm::resizeTarget(const Vector2D& Δ, SP<ITarget> target, eRectCorner corner) {
