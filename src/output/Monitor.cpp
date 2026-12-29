@@ -27,6 +27,7 @@
 #include "../layout/target/Target.hpp"
 #include "../eventLoop/EventLoopManager.hpp"
 #include "../protocols/core/Compositor.hpp"
+#include "../protocols/core/Subcompositor.hpp"
 #include "../protocols/core/DataDevice.hpp"
 #include "../render/Renderer.hpp"
 #include "../ipc/s2/S2.hpp"
@@ -1875,6 +1876,72 @@ bool CMonitor::updateTearing() {
     return m_tearingState.activelyTearing;
 }
 
+static Aquamarine::eOutputColorEncoding toAqColorEncoding(NColorManagement::eYCbCrCoefficients coeffs) {
+    switch (coeffs) {
+        case NColorManagement::CM_YCBCR_COEFFICIENTS_BT601: return Aquamarine::AQ_OUTPUT_COLOR_ENCODING_BT601;
+        case NColorManagement::CM_YCBCR_COEFFICIENTS_BT709: return Aquamarine::AQ_OUTPUT_COLOR_ENCODING_BT709;
+        case NColorManagement::CM_YCBCR_COEFFICIENTS_BT2020: return Aquamarine::AQ_OUTPUT_COLOR_ENCODING_BT2020;
+        case NColorManagement::CM_YCBCR_COEFFICIENTS_UNSET: return Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO;
+    }
+    return Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO;
+}
+
+static Aquamarine::eOutputColorRange toAqColorRange(NColorManagement::eYCbCrRange range) {
+    switch (range) {
+        case NColorManagement::CM_YCBCR_RANGE_FULL: return Aquamarine::AQ_OUTPUT_COLOR_RANGE_FULL;
+        case NColorManagement::CM_YCBCR_RANGE_LIMITED: return Aquamarine::AQ_OUTPUT_COLOR_RANGE_LIMITED;
+        case NColorManagement::CM_YCBCR_RANGE_UNSET: return Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO;
+    }
+    return Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO;
+}
+
+bool CMonitor::computeDirectScanoutGeometry(const PHLWINDOW& candidate, const SP<CWLSurfaceResource>& surf, CBox& srcBox, CBox& dstBox) const {
+    srcBox = {};
+    dstBox = {};
+
+    if (!candidate || !surf || !candidate->wlSurface() || !candidate->wlSurface()->resource())
+        return false;
+
+    const auto& bufSize = surf->m_current.bufferSize;
+    if (bufSize.x <= 0 || bufSize.y <= 0)
+        return false;
+
+    const auto mainSurf = candidate->wlSurface()->resource();
+    const bool isSub    = surf != mainSurf;
+
+    // 1:1 unscaled main-surface fast path (preserves existing behavior identically).
+    if (!isSub && bufSize == m_pixelSize && !surf->m_current.viewport.hasSource)
+        return true;
+
+    CBox src = surf->m_current.viewport.hasSource ? surf->m_current.viewport.source : CBox{{}, bufSize};
+    if (src.w <= 0 || src.h <= 0 || src.x < 0 || src.y < 0 || src.x + src.w > bufSize.x || src.y + src.h > bufSize.y)
+        return false;
+
+    CBox dst = CBox{{}, m_pixelSize};
+    if (isSub) {
+        SP<CWLSubsurfaceResource> match;
+        for (auto const& sub : mainSurf->m_subsurfaces) {
+            if (!sub.expired() && sub->m_surface.lock() == surf) {
+                match = sub.lock();
+                break;
+            }
+        }
+        if (!match)
+            return false;
+
+        dst = CBox{match->m_position * m_scale, surf->m_current.size * m_scale}.round();
+        if (dst.w <= 0 || dst.h <= 0 || dst.x < 0 || dst.y < 0 || dst.x + dst.w > m_pixelSize.x || dst.y + dst.h > m_pixelSize.y)
+            return false;
+    }
+
+    if (src == CBox{{}, bufSize} && dst == CBox{{}, m_pixelSize} && bufSize == m_pixelSize)
+        return true;
+
+    srcBox = src;
+    dstBox = dst;
+    return true;
+}
+
 uint16_t CMonitor::isDSBlocked(bool full) {
     uint16_t    reasons        = 0;
     static auto PDIRECTSCANOUT = CConfigValue<Config::INTEGER>("render:direct_scanout");
@@ -1957,15 +2024,16 @@ uint16_t CMonitor::isDSBlocked(bool full) {
         return reasons;
     }
 
-    if (PSURFACE->m_current.bufferSize != m_pixelSize || PSURFACE->m_current.transform != m_transform) {
+    CBox scanoutSrcBox, scanoutDstBox;
+    if (PSURFACE->m_current.transform != m_transform || !computeDirectScanoutGeometry(PCANDIDATE, PSURFACE, scanoutSrcBox, scanoutDstBox)) {
         reasons |= DS_BLOCK_TRANSFORM;
         if (!full)
             return reasons;
     }
 
-    // we can't scanout shm buffers, nor yuv, as we don't set the plane's color encoding.
+    // we can't scanout shm buffers.
     const auto params = PSURFACE->m_current.buffer->dmabuf();
-    if (!params.success || !PSURFACE->m_current.texture->isDMA() /* dmabuf */ || NFormatUtils::isFormatYUV(params.format)) {
+    if (!params.success || !PSURFACE->m_current.texture->isDMA() /* dmabuf */) {
         reasons |= DS_BLOCK_DMA;
         if (!full)
             return reasons;
@@ -2048,8 +2116,13 @@ bool CMonitor::attemptDirectScanout() {
     const auto  previousFormat           = m_drmFormat;
     const auto  previousBuffer           = m_output->state->state().buffer;
     const auto  previousPresentationMode = m_output->state->state().presentationMode;
+    const auto  previousColorRange       = m_output->state->state().colorRange;
+    const auto  previousColorEncoding    = m_output->state->state().colorEncoding;
+    const auto  previousSrcBox           = m_output->state->state().bufferSrcBox;
+    const auto  previousDstBox           = m_output->state->state().bufferDstBox;
     bool        scanoutCommitted         = false;
-    CScopeGuard rollbackState            = {[this, previousFormat, previousBuffer, previousPresentationMode, &scanoutCommitted]() {
+    CScopeGuard rollbackState            = {[this, previousFormat, previousBuffer, previousPresentationMode, previousColorRange, previousColorEncoding, previousSrcBox,
+                                             previousDstBox, &scanoutCommitted]() {
         if (scanoutCommitted)
             return;
 
@@ -2057,14 +2130,33 @@ bool CMonitor::attemptDirectScanout() {
         m_output->state->setFormat(previousFormat);
         m_output->state->setBuffer(previousBuffer);
         m_output->state->setPresentationMode(previousPresentationMode);
+        m_output->state->setColorRange(previousColorRange);
+        m_output->state->setColorEncoding(previousColorEncoding);
+        m_output->state->setBufferSrcBox(previousSrcBox);
+        m_output->state->setBufferDstBox(previousDstBox);
         m_output->state->resetExplicitFences();
     }};
 
-    const bool  NEEDS_TEST = !m_lastScanout || m_drmFormat != params.format; // do not retest while it's active
+    CBox scanoutSrcBox, scanoutDstBox;
+    if (!computeDirectScanoutGeometry(PCANDIDATE, PSURFACE, scanoutSrcBox, scanoutDstBox))
+        return false;
+
+    const auto desiredEncoding = NFormatUtils::isFormatYUV(params.format) ? toAqColorEncoding(PSURFACE->m_current.colorRepresentation.coefficients) :
+                                                                            Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO;
+    const auto desiredRange    = NFormatUtils::isFormatYUV(params.format) ? toAqColorRange(PSURFACE->m_current.colorRepresentation.range) :
+                                                                            Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO;
+
+    const bool NEEDS_TEST = !m_lastScanout || m_drmFormat != params.format || scanoutSrcBox != previousSrcBox || scanoutDstBox != previousDstBox ||
+        desiredEncoding != previousColorEncoding || desiredRange != previousColorRange; // do not retest while unchanged
     if (m_drmFormat != params.format) {
         m_output->state->setFormat(params.format);
         m_drmFormat = params.format;
     }
+
+    m_output->state->setBufferSrcBox(scanoutSrcBox);
+    m_output->state->setBufferDstBox(scanoutDstBox);
+    m_output->state->setColorEncoding(desiredEncoding);
+    m_output->state->setColorRange(desiredRange);
 
     m_output->state->setBuffer(PBUFFER);
     LOG(Log::TRACE, "attemptDirectScanout: setting presentation mode");
@@ -2149,6 +2241,11 @@ void CMonitor::handleDSleave() {
     // reset DRM format, but only if needed since it might modeset
     if (m_output->state->state().drmFormat != m_prevDrmFormat)
         m_output->state->setFormat(m_prevDrmFormat);
+
+    m_output->state->setColorEncoding(Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO);
+    m_output->state->setColorRange(Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO);
+    m_output->state->setBufferSrcBox({});
+    m_output->state->setBufferDstBox({});
 
     m_drmFormat   = m_prevDrmFormat;
     m_blurFBDirty = true;
@@ -2751,8 +2848,10 @@ PImageDescription CMonitor::workBufferImageDescription() {
 }
 
 WP<CMonitorResources> CMonitor::resources() {
-    const auto DRM_FORMAT = useFP16() ? DRM_FORMAT_ABGR16161616F : m_output->state->state().drmFormat;
-    const auto DESC       = workBufferImageDescription();
+    const auto STATE_FORMAT = m_output->state->state().drmFormat;
+    const auto BASE_FORMAT  = NFormatUtils::isFormatYUV(STATE_FORMAT) ? (m_prevDrmFormat != DRM_FORMAT_INVALID ? m_prevDrmFormat : DRM_FORMAT_XRGB8888) : STATE_FORMAT;
+    const auto DRM_FORMAT   = useFP16() ? DRM_FORMAT_ABGR16161616F : BASE_FORMAT;
+    const auto DESC         = workBufferImageDescription();
 
     if (!m_resources || m_resources->m_drmFormat != DRM_FORMAT || m_resources->m_size != m_transformedSize)
         m_resources = makeUnique<CMonitorResources>(m_self, DRM_FORMAT, m_transformedSize, DESC);

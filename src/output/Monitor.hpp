@@ -282,6 +282,7 @@ namespace Monitor {
         void         updateSurfaceScaleTransformDetails();
         bool         updateTearing();
         uint16_t     isDSBlocked(bool full = false);
+        bool         computeDirectScanoutGeometry(const PHLWINDOW& candidate, const SP<CWLSurfaceResource>& surf, CBox& srcBox, CBox& dstBox) const;
         bool         attemptDirectScanout();
         void         handleDSleave();
         bool         canAttemptDirectScanoutFast() const;

@@ -1097,6 +1097,21 @@ bool CWindow::priorityFocus() {
     return !m_backend->isX11() && CAsyncDialogBox::isPriorityDialogBox(m_backend->pid());
 }
 
+static bool hasMappedSubsurface(const SP<CWLSurfaceResource>& surf) {
+    if (!surf)
+        return false;
+    for (auto const& sub : surf->m_subsurfaces) {
+        if (sub.expired() || sub->m_surface.expired())
+            continue;
+        auto child = sub->m_surface.lock();
+        if (!child)
+            continue;
+        if (child->m_current.texture || hasMappedSubsurface(child))
+            return true;
+    }
+    return false;
+}
+
 SP<CWLSurfaceResource> CWindow::getSolitaryResource() const {
     if (!m_wlSurface || !m_wlSurface->resource())
         return nullptr;
@@ -1112,27 +1127,41 @@ SP<CWLSurfaceResource> CWindow::getSolitaryResource() const {
         return res;
 
     if (res->m_subsurfaces.size() >= 1) {
-        if (!res->hasVisibleSubsurface())
+        if (!hasMappedSubsurface(res))
             return res;
 
-        if (res->m_subsurfaces.size() == 1) {
-            if (res->m_subsurfaces[0].expired() || res->m_subsurfaces[0]->m_surface.expired())
+        SP<CWLSubsurfaceResource> visibleSubsurf;
+        for (auto const& sub : res->m_subsurfaces) {
+            if (sub.expired() || sub->m_surface.expired())
+                continue;
+            auto surf = sub->m_surface.lock();
+            if (!surf || (!surf->m_current.texture && !hasMappedSubsurface(surf)))
+                continue;
+            if (visibleSubsurf)
                 return nullptr;
-
-            auto subsurf = res->m_subsurfaces[0];
-
-            // A subsurface under the main surface cannot result in a solitary resource
-            if (subsurf->m_zIndex < 0)
-                return nullptr;
-
-            auto surf = subsurf->m_surface.lock();
-
-            // check if the subsurface covers the main surface
-            if (!surf || surf->m_subsurfaces.size() != 0 || surf->extends() != res->extends() || !surf->m_current.texture || !surf->m_current.texture->m_opaque)
-                return nullptr;
-
-            return surf;
+            visibleSubsurf = sub.lock();
         }
+
+        if (!visibleSubsurf)
+            return res;
+
+        // A subsurface under the main surface cannot result in a solitary resource
+        if (visibleSubsurf->m_zIndex < 0)
+            return nullptr;
+
+        auto surf = visibleSubsurf->m_surface.lock();
+        if (!surf || hasMappedSubsurface(surf) || !surf->m_current.texture || !surf->m_current.texture->m_opaque)
+            return nullptr;
+
+        // Check if the subsurface covers the main surface, or sits inside an opaque black
+        // single-pixel letterbox parent (e.g. fullscreen 16:9 video on a 16:10 display).
+        if (surf->extends() == res->extends())
+            return surf;
+
+        if (res->m_current.opaqueBlackSinglePixel && visibleSubsurf->m_position.x >= 0 && visibleSubsurf->m_position.y >= 0 &&
+            visibleSubsurf->m_position.x + surf->m_current.size.x <= res->m_current.size.x &&
+            visibleSubsurf->m_position.y + surf->m_current.size.y <= res->m_current.size.y)
+            return surf;
     }
 
     return nullptr;

@@ -121,6 +121,7 @@ struct SSurfaceState {
 
     // texture of surface content, used for rendering
     SP<Render::ITexture> texture;
+    bool                 opaqueBlackSinglePixel = false;
     void                 updateSynchronousTexture(SP<Render::ITexture> lastTexture);
 
     // fifo

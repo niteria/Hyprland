@@ -1,6 +1,7 @@
 #include "SurfaceState.hpp"
 #include "helpers/Format.hpp"
 #include "protocols/types/Buffer.hpp"
+#include "protocols/SinglePixel.hpp"
 #include "protocols/PresentationTime.hpp"
 #include "eventLoop/EventLoopManager.hpp"
 #include "render/Renderer.hpp"
@@ -130,6 +131,8 @@ void SSurfaceState::mergeFrom(SSurfaceState& ref) {
         buffer     = ref.buffer;
         texture    = ref.texture;
         bufferSize = ref.bufferSize;
+        auto* sp               = dynamic_cast<CSinglePixelBuffer*>(buffer.m_buffer.get());
+        opaqueBlackSinglePixel = sp && sp->isOpaqueBlack();
     }
 
     if (ref.updated.bits.damage) {
@@ -192,6 +195,8 @@ void SSurfaceState::updateFrom(SSurfaceState& ref) {
         buffer     = ref.buffer;
         texture    = ref.texture;
         bufferSize = ref.bufferSize;
+        auto* sp               = dynamic_cast<CSinglePixelBuffer*>(buffer.m_buffer.get());
+        opaqueBlackSinglePixel = sp && sp->isOpaqueBlack();
     }
 
     if (ref.updated.bits.damage) {

@@ -8,7 +8,8 @@ CSinglePixelBuffer::CSinglePixelBuffer(uint32_t id, wl_client* client, CHyprColo
 
     m_color = col_.getAsHex();
 
-    m_opaque = col_.a >= 1.F;
+    m_opaque      = col_.a >= 1.F;
+    m_opaqueBlack = m_opaque && col_.r == 0.F && col_.g == 0.F && col_.b == 0.F;
 
     m_texture = Render::renderer()->createTexture(DRM_FORMAT_ARGB8888, rc<uint8_t*>(&m_color), 4, Vector2D{1, 1});
 
@@ -57,6 +58,10 @@ void CSinglePixelBuffer::endDataPtr() {
 
 bool CSinglePixelBuffer::good() {
     return m_resource->good();
+}
+
+bool CSinglePixelBuffer::isOpaqueBlack() const {
+    return m_opaqueBlack;
 }
 
 CSinglePixelBufferResource::CSinglePixelBufferResource(uint32_t id, wl_client* client, CHyprColor color) {

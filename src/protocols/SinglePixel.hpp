@@ -20,10 +20,12 @@ class CSinglePixelBuffer : public IHLBuffer {
     virtual void                                   endDataPtr();
     //
     bool good();
+    bool isOpaqueBlack() const;
     bool m_success = false;
 
   private:
-    uint32_t m_color = 0x00000000;
+    uint32_t m_color       = 0x00000000;
+    bool     m_opaqueBlack = false;
 };
 
 class CSinglePixelBufferResource {
